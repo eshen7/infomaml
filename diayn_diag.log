@@ -1,0 +1,1 @@
+# DIAYN diagnostic log. args={'env': 'ant', 'n_skills': 8, 'num_envs': 128, 'max_steps': 5000000, 'episode_length': 1000, 'batch_size': 256, 'buffer_size': 1000000, 'lr': 0.0003, 'gamma': 0.99, 'tau': 0.005, 'seed': 0, 'log_interval': 5000, 'debug': False, 'profile': None, 'log_file': 'diayn_diag.log', 'fixed_alpha': False, 'skill_scale': 10.0}

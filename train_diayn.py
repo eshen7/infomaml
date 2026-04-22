@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--log_interval", type=int, default=5000)
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--profile", type=str, default=None, help="path to save JAX trace (e.g. /tmp/jax-trace)")
+    parser.add_argument("--skill_scale", type=float, default=10.0, help="multiplier applied to one-hot skill vector in augmented obs")
     args = parser.parse_args()
 
     if args.debug:
@@ -61,6 +62,7 @@ def main():
         tau=args.tau,
         batch_size=args.batch_size,
         buffer_size=args.buffer_size,
+        skill_scale=args.skill_scale,
     )
 
     key = jax.random.PRNGKey(args.seed)

@@ -36,6 +36,7 @@ class DIAYNAgent:
         alpha: float = 0.1,
         batch_size: int = 256,
         buffer_size: int = 1_000_000,
+        skill_scale: float = 10.0,
     ):
         self.obs_dim = obs_dim
         self.action_dim = action_dim
@@ -45,6 +46,7 @@ class DIAYNAgent:
         self.alpha = alpha
         self.batch_size = batch_size
         self.log_p_z = -jnp.log(jnp.float32(n_skills))
+        self.skill_scale = skill_scale
 
         self.policy_net = PolicyNetwork(action_dim=action_dim, hidden_dims=hidden_dims)
         self.q1_net = QNetwork(hidden_dims=hidden_dims)
@@ -86,7 +88,7 @@ class DIAYNAgent:
         )
 
     def _augment_obs(self, obs, skills):
-        one_hot = jax.nn.one_hot(skills, self.n_skills)
+        one_hot = jax.nn.one_hot(skills, self.n_skills) * self.skill_scale
         return jnp.concatenate([obs, one_hot], axis=-1)
 
     def choose_action(self, training_state, obs, skills, key):

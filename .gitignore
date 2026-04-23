@@ -1,2 +1,5 @@
 .venv/
 logs/
+experiments/*
+diayn/__pycache__
+crl/__pycache__

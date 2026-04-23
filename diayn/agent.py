@@ -6,6 +6,7 @@ import optax
 import flax
 from .model import PolicyNetwork, QNetwork, Discriminator
 from .replay_memory import ReplayBuffer, BufferState
+from crl import ContrastiveCritic
 
 
 @flax.struct.dataclass
@@ -16,10 +17,12 @@ class TrainingState:
     target_q1_params: any
     target_q2_params: any
     disc_params: any
+    crl_params: any
     policy_opt_state: any
     q1_opt_state: any
     q2_opt_state: any
     disc_opt_state: any
+    crl_opt_state: any
     rng: jnp.ndarray
 
 
@@ -36,7 +39,11 @@ class DIAYNAgent:
         alpha: float = 0.1,
         batch_size: int = 256,
         buffer_size: int = 1_000_000,
+        num_envs: int = 128,
         skill_scale: float = 10.0,
+        crl_repr_dim: int = 64,
+        crl_hidden_dim: int = 256,
+        crl_depth: int = 2,
     ):
         self.obs_dim = obs_dim
         self.action_dim = action_dim
@@ -52,26 +59,36 @@ class DIAYNAgent:
         self.q1_net = QNetwork(hidden_dims=hidden_dims)
         self.q2_net = QNetwork(hidden_dims=hidden_dims)
         self.discriminator = Discriminator(n_skills=n_skills, hidden_dims=hidden_dims)
+        self.crl_critic = ContrastiveCritic(
+            n_skills=n_skills,
+            skill_scale=skill_scale,
+            repr_dim=crl_repr_dim,
+            hidden_dim=crl_hidden_dim,
+            depth=crl_depth,
+        )
 
         self.policy_optimizer = optax.adam(lr)
         self.q1_optimizer = optax.adam(lr)
         self.q2_optimizer = optax.adam(lr)
         self.disc_optimizer = optax.adam(lr)
+        self.crl_optimizer = optax.adam(lr)
 
-        self.buffer = ReplayBuffer(obs_dim, action_dim, buffer_size, batch_size)
+        self.buffer = ReplayBuffer(obs_dim, action_dim, buffer_size, batch_size, num_envs)
 
     def init_state(self, key) -> TrainingState:
-        k1, k2, k3, k4, rng = jax.random.split(key, 5)
+        k1, k2, k3, k4, k5, rng = jax.random.split(key, 6)
 
         aug_obs_dim = self.obs_dim + self.n_skills
         dummy_aug_obs = jnp.zeros((1, aug_obs_dim))
         dummy_raw_obs = jnp.zeros((1, self.obs_dim))
         dummy_action = jnp.zeros((1, self.action_dim))
+        dummy_skill = jnp.zeros((1,), dtype=jnp.int32)
 
         policy_params = self.policy_net.init(k1, dummy_aug_obs)
         q1_params = self.q1_net.init(k2, dummy_aug_obs, dummy_action)
         q2_params = self.q2_net.init(k3, dummy_aug_obs, dummy_action)
         disc_params = self.discriminator.init(k4, dummy_raw_obs)
+        crl_params = self.crl_critic.init(k5, dummy_raw_obs, dummy_action, dummy_skill, dummy_raw_obs)
 
         return TrainingState(
             policy_params=policy_params,
@@ -80,10 +97,12 @@ class DIAYNAgent:
             target_q1_params=q1_params,
             target_q2_params=q2_params,
             disc_params=disc_params,
+            crl_params=crl_params,
             policy_opt_state=self.policy_optimizer.init(policy_params),
             q1_opt_state=self.q1_optimizer.init(q1_params),
             q2_opt_state=self.q2_optimizer.init(q2_params),
             disc_opt_state=self.disc_optimizer.init(disc_params),
+            crl_opt_state=self.crl_optimizer.init(crl_params),
             rng=rng,
         )
 
@@ -96,7 +115,8 @@ class DIAYNAgent:
         action, _ = self.policy_net.sample(training_state.policy_params, aug_obs, key)
         return action
 
-    def train_step(self, training_state, obs, actions, next_obs, skills, dones):
+    def train_step(self, training_state, obs, actions, next_obs, skills, dones,
+                   future_obs, valid_future):
         key, key_actor, key_critic = jax.random.split(training_state.rng, 3)
 
         alpha = self.alpha
@@ -179,11 +199,41 @@ class DIAYNAgent:
             target_q2_params, new_q2_params,
         )
 
+        def crl_loss_fn(cp): # nce
+            sa_repr, g_repr = self.crl_critic.apply(cp, obs, actions, skills, future_obs)
+            logits = ContrastiveCritic.score(sa_repr, g_repr)
+            diag = jnp.diag(logits)
+            log_norm = jax.nn.logsumexp(logits, axis=1)
+            per_row_loss = -(diag - log_norm)
+            denom = jnp.maximum(jnp.sum(valid_future), 1.0)
+            loss = jnp.sum(per_row_loss * valid_future) / denom
+            preds = jnp.argmax(logits, axis=1)
+            correct = (preds == jnp.arange(logits.shape[0])).astype(jnp.float32)
+            acc = jnp.sum(correct * valid_future) / denom
+            B = logits.shape[0]
+            I = jnp.eye(B)
+            logits_pos = jnp.sum(logits * I) / B
+            logits_neg = jnp.sum(logits * (1.0 - I)) / (B * (B - 1))
+            return loss, (acc, logits_pos, logits_neg)
+
+        (crl_loss, (crl_acc, crl_logits_pos, crl_logits_neg)), crl_grads = jax.value_and_grad(
+            crl_loss_fn, has_aux=True
+        )(training_state.crl_params)
+        crl_updates, new_crl_opt_state = self.crl_optimizer.update(
+            crl_grads, training_state.crl_opt_state, training_state.crl_params
+        )
+        new_crl_params = optax.apply_updates(training_state.crl_params, crl_updates)
+
         metrics = {
             "critic_loss": critic_loss,
             "actor_loss": actor_loss,
             "disc_loss": disc_loss,
             "mean_reward": jnp.mean(reward),
+            "crl_loss": crl_loss,
+            "crl_acc": crl_acc,
+            "crl_logits_pos": crl_logits_pos,
+            "crl_logits_neg": crl_logits_neg,
+            "crl_valid_frac": jnp.mean(valid_future),
         }
 
         new_state = training_state.replace(
@@ -193,10 +243,12 @@ class DIAYNAgent:
             target_q1_params=new_target_q1,
             target_q2_params=new_target_q2,
             disc_params=new_disc_params,
+            crl_params=new_crl_params,
             policy_opt_state=new_policy_opt_state,
             q1_opt_state=new_q1_opt_state,
             q2_opt_state=new_q2_opt_state,
             disc_opt_state=new_disc_opt_state,
+            crl_opt_state=new_crl_opt_state,
             rng=key,
         )
 
